@@ -1,0 +1,118 @@
+# ---------------------------------------------------------------------------
+# Pigeon — Telegram Web clone
+# ---------------------------------------------------------------------------
+
+# Dependencies
+node_modules/
+.pnp
+.pnp.*
+.yarn/*
+!.yarn/patches
+!.yarn/plugins
+!.yarn/releases
+!.yarn/versions
+jspm_packages/
+
+# pnpm
+.pnpm-store/
+.pnpm-debug.log*
+
+# Build output / compiled assets
+dist/
+build/
+out/
+.output/
+.vite/
+.turbo/
+*.tsbuildinfo
+tsconfig.tsbuildinfo
+
+# NestJS
+apps/server/dist/
+
+# Vite / React (apps/web)
+apps/web/dist/
+apps/web/.vite/
+
+# Environment & secrets — NEVER commit
+.env
+.env.*
+!.env.example
+!.env.sample
+*.local
+secrets/
+*.pem
+*.key
+*.crt
+*.p12
+vapid.json
+sops.yaml.dec
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+# Testing & coverage
+coverage/
+.nyc_output/
+*.lcov
+playwright-report/
+playwright/.cache/
+test-results/
+.vitest/
+blob-report/
+
+# Caches
+.cache/
+.eslintcache
+.stylelintcache
+.parcel-cache/
+.npm/
+
+# Docker / self-hosted runtime data (volumes, uploads, backups)
+docker-data/
+volumes/
+pgdata/
+redis-data/
+minio-data/
+uploads/
+media/
+backups/
+*.dump
+*.sql.gz
+
+# Observability local data
+grafana-data/
+prometheus-data/
+loki-data/
+
+# Editor / IDE
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.shared.json
+.idea/
+*.swp
+*.swo
+*~
+*.sublime-workspace
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+desktop.ini
+
+# Misc
+*.tgz
+.tmp/
+tmp/
+.history/

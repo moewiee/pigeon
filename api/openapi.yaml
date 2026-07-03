@@ -1,0 +1,2393 @@
+openapi: 3.1.0
+info:
+  title: Pigeon REST API
+  version: 0.1.0
+  summary: Self-hosted Telegram Web clone for a private friend group.
+  description: >
+    Machine-readable companion to docs/08-api-rest.md. Covers the full P0 surface.
+    Conventions per docs/00-foundation.md section 6.2: snake_case JSON, UUIDv7 ids,
+    ISO 8601 UTC timestamps with milliseconds, cursor pagination
+    {items, next_cursor}, RFC 9457 problem+json errors, per-chat monotonic seq.
+  contact:
+    name: Pigeon maintainers
+servers:
+  - url: https://pigeon.example/api/v1
+    description: Production (single self-hosted instance)
+security:
+  - bearerAuth: []
+tags:
+  - name: auth
+  - name: sessions
+  - name: invites
+  - name: users
+  - name: contacts
+  - name: blocks
+  - name: chats
+  - name: messages
+  - name: media
+  - name: members
+  - name: invite-links
+  - name: settings
+  - name: push
+
+paths:
+  /auth/register:
+    post:
+      tags: [auth]
+      operationId: register
+      summary: Register with an invite code (F-AUTH-1)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, email, password, display_name, invite_code]
+              properties:
+                username: {type: string, pattern: "^[a-z][a-z0-9_]{4,31}$"}
+                email: {type: string, format: email}
+                password: {type: string, minLength: 8, maxLength: 128}
+                display_name: {type: string, minLength: 1, maxLength: 64}
+                invite_code: {type: string}
+      responses:
+        "201":
+          description: Account and initial session created; sets pigeon_rt cookie.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AuthResponse"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Validation"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /auth/login:
+    post:
+      tags: [auth]
+      operationId: login
+      summary: Login with username-or-email + password (F-AUTH-2)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, password]
+              properties:
+                identifier: {type: string, description: Username or email.}
+                password: {type: string}
+                device_label: {type: string, maxLength: 64}
+      responses:
+        "200":
+          description: Authenticated; sets pigeon_rt cookie.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AuthResponse"}
+        "401":
+          description: INVALID_CREDENTIALS, or TOTP_REQUIRED with extension field totp_token.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /auth/login/totp:
+    post:
+      tags: [auth]
+      operationId: loginTotp
+      summary: Complete the TOTP second factor (F-AUTH-6)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [totp_token, code]
+              properties:
+                totp_token: {type: string, description: Opaque token from the TOTP_REQUIRED login response (TTL 5 min).}
+                code: {type: string, description: 6-digit TOTP or a single-use recovery code.}
+      responses:
+        "200":
+          description: Authenticated; sets pigeon_rt cookie.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/AuthResponse"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /auth/refresh:
+    post:
+      tags: [auth]
+      operationId: refreshToken
+      summary: Rotate the refresh token and mint a new access token (F-AUTH-4)
+      security:
+        - refreshCookie: []
+      responses:
+        "200":
+          description: New access token; Set-Cookie rotates pigeon_rt. Reuse of an old cookie revokes the session (SESSION_REVOKED).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in]
+                properties:
+                  access_token: {type: string}
+                  token_type: {type: string, const: Bearer}
+                  expires_in: {type: integer, const: 900}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      operationId: logout
+      summary: Revoke the current session (F-AUTH-3)
+      responses:
+        "204": {description: Session revoked; cookie cleared.}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /auth/password/change:
+    post:
+      tags: [auth]
+      operationId: changePassword
+      summary: Change password with re-authentication (F-AUTH-7)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password]
+              properties:
+                current_password: {type: string}
+                new_password: {type: string, minLength: 8, maxLength: 128}
+                revoke_other_sessions: {type: boolean, default: false}
+      responses:
+        "204": {description: Password changed.}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /auth/password/reset/request:
+    post:
+      tags: [auth]
+      operationId: requestPasswordReset
+      summary: Email a time-limited reset link (F-AUTH-8)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: {type: string, format: email}
+      responses:
+        "202": {description: Accepted regardless of account existence (no oracle).}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /auth/password/reset/confirm:
+    post:
+      tags: [auth]
+      operationId: confirmPasswordReset
+      summary: Set a new password with an emailed token (F-AUTH-8)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, new_password]
+              properties:
+                token: {type: string}
+                new_password: {type: string, minLength: 8, maxLength: 128}
+      responses:
+        "204": {description: Password set; all sessions revoked.}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /auth/totp/enroll:
+    post:
+      tags: [auth]
+      operationId: enrollTotp
+      summary: Begin TOTP enrollment (F-AUTH-5)
+      responses:
+        "200":
+          description: Provisioning secret (not yet active).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [secret, otpauth_uri]
+                properties:
+                  secret: {type: string, examples: [JBSWY3DPEHPK3PXP]}
+                  otpauth_uri: {type: string, examples: ["otpauth://totp/Pigeon:finn?secret=JBSWY3DPEHPK3PXP&issuer=Pigeon"]}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /auth/totp/enable:
+    post:
+      tags: [auth]
+      operationId: enableTotp
+      summary: Confirm enrollment with a code; returns recovery codes once (F-AUTH-5)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code: {type: string}
+      responses:
+        "200":
+          description: TOTP enabled.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recovery_codes]
+                properties:
+                  recovery_codes:
+                    type: array
+                    items: {type: string}
+                    minItems: 9
+                    maxItems: 9
+        "401": {$ref: "#/components/responses/Unauthorized"}
+        "409": {$ref: "#/components/responses/Conflict"}
+
+  /auth/totp:
+    delete:
+      tags: [auth]
+      operationId: disableTotp
+      summary: Disable TOTP (requires password + code) (F-AUTH-5)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, code]
+              properties:
+                password: {type: string}
+                code: {type: string}
+      responses:
+        "204": {description: TOTP disabled.}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /sessions:
+    get:
+      tags: [sessions]
+      operationId: listSessions
+      summary: List active sessions (F-AUTH-10)
+      responses:
+        "200":
+          description: Sessions (max 10).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Session"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /sessions/others:
+    delete:
+      tags: [sessions]
+      operationId: revokeOtherSessions
+      summary: Revoke all sessions except the current one (F-AUTH-10)
+      responses:
+        "200":
+          description: Revocation summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked_count]
+                properties:
+                  revoked_count: {type: integer}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /sessions/{session_id}:
+    delete:
+      tags: [sessions]
+      operationId: revokeSession
+      summary: Revoke one session (F-AUTH-10)
+      parameters:
+        - name: session_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "204": {description: Session revoked; its socket is disconnected.}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /invites:
+    get:
+      tags: [invites]
+      operationId: listInvites
+      summary: List registration invites (instance admin) (F-AUTH-12)
+      parameters:
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+        - name: status
+          in: query
+          schema: {type: string, enum: [active, expired, revoked, exhausted]}
+      responses:
+        "200":
+          description: Invites.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Invite"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+    post:
+      tags: [invites]
+      operationId: createInvite
+      summary: Create a registration invite code (instance admin) (F-AUTH-12)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                max_uses: {type: integer, minimum: 1, maximum: 50, default: 1}
+                expires_at: {type: string, format: date-time}
+                note: {type: string, maxLength: 128}
+      responses:
+        "201":
+          description: Invite created.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Invite"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /invites/{invite_id}:
+    delete:
+      tags: [invites]
+      operationId: revokeInvite
+      summary: Revoke an invite code (instance admin) (F-AUTH-12)
+      parameters:
+        - name: invite_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "204": {description: Revoked (idempotent).}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /me:
+    get:
+      tags: [users]
+      operationId: getMe
+      summary: Get own profile (F-USER-1)
+      responses:
+        "200":
+          description: Own user with private fields.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnUser"}
+    patch:
+      tags: [users]
+      operationId: updateMe
+      summary: Update own profile (F-USER-1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                display_name: {type: string, minLength: 1, maxLength: 64}
+                bio: {type: string, maxLength: 140}
+                username: {type: string, pattern: "^[a-z][a-z0-9_]{4,31}$"}
+      responses:
+        "200":
+          description: Updated profile; fans out user.updated.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnUser"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Validation"}
+    delete:
+      tags: [users]
+      operationId: deleteMe
+      summary: Schedule account deletion with 7-day grace (F-SET-4)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: {type: string}
+                totp_code: {type: string, description: Required iff TOTP is enabled.}
+      responses:
+        "202":
+          description: Deletion scheduled; login during grace cancels.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [pending_deletion_at]
+                properties:
+                  pending_deletion_at: {type: string, format: date-time}
+        "401": {$ref: "#/components/responses/Unauthorized"}
+
+  /me/avatar:
+    put:
+      tags: [users]
+      operationId: setMyAvatar
+      summary: Set profile avatar from an uploaded attachment (F-USER-2)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [attachment_id]
+              properties:
+                attachment_id: {type: string, format: uuid}
+      responses:
+        "200":
+          description: Updated profile.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/OwnUser"}
+        "415":
+          description: Not a usable photo attachment.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+        "422": {$ref: "#/components/responses/Validation"}
+    delete:
+      tags: [users]
+      operationId: removeMyAvatar
+      summary: Remove profile avatar (F-USER-2)
+      responses:
+        "204": {description: Avatar removed.}
+
+  /users:
+    get:
+      tags: [users]
+      operationId: lookupUsers
+      summary: Look up users by username prefix (F-USER-7)
+      parameters:
+        - name: username
+          in: query
+          required: true
+          schema: {type: string, minLength: 2, maxLength: 32}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: Matching users (exact, then prefix, then similar).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/User"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /users/{user_id}:
+    get:
+      tags: [users]
+      operationId: getUser
+      summary: Get a user's public profile (F-USER-1)
+      parameters:
+        - {$ref: "#/components/parameters/UserId"}
+      responses:
+        "200":
+          description: Public profile (privacy settings may null last_seen_at/avatar).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/User"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /contacts:
+    get:
+      tags: [contacts]
+      operationId: listContacts
+      summary: List contacts with presence (F-USER-4)
+      parameters:
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+        - name: sort
+          in: query
+          schema: {type: string, enum: [name, last_seen], default: name}
+      responses:
+        "200":
+          description: Contacts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Contact"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    post:
+      tags: [contacts]
+      operationId: addContact
+      summary: Add a contact (F-USER-3)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_id]
+              properties:
+                user_id: {type: string, format: uuid}
+                alias: {type: ["string", "null"], maxLength: 64}
+      responses:
+        "201":
+          description: Contact added; fans out contact.added to own sessions.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Contact"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /contacts/{user_id}:
+    delete:
+      tags: [contacts]
+      operationId: removeContact
+      summary: Remove a contact (F-USER-3)
+      parameters:
+        - {$ref: "#/components/parameters/UserId"}
+      responses:
+        "204": {description: Removed; fans out contact.removed to own sessions.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /blocks:
+    get:
+      tags: [blocks]
+      operationId: listBlocks
+      summary: List blocked users (F-USER-8, F-SET-3)
+      parameters:
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: Blocked users.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/User"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+
+  /blocks/{user_id}:
+    put:
+      tags: [blocks]
+      operationId: blockUser
+      summary: Block a user (idempotent) (F-USER-8)
+      parameters:
+        - {$ref: "#/components/parameters/UserId"}
+      responses:
+        "204": {description: Blocked.}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+    delete:
+      tags: [blocks]
+      operationId: unblockUser
+      summary: Unblock a user (idempotent) (F-USER-8)
+      parameters:
+        - {$ref: "#/components/parameters/UserId"}
+      responses:
+        "204": {description: Unblocked.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats:
+    get:
+      tags: [chats]
+      operationId: listChats
+      summary: Chat list snapshot (F-CHAT-1)
+      parameters:
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+        - name: archived
+          in: query
+          schema: {type: boolean, default: false}
+      responses:
+        "200":
+          description: Chats, pinned first, then by last activity.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Chat"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    post:
+      tags: [chats]
+      operationId: createChat
+      summary: Create/open a chat (private idempotent, group, channel P1, saved P1) (F-CHAT-2, F-GRP-1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  title: PrivateChat
+                  required: [type, user_id]
+                  properties:
+                    type: {type: string, const: private}
+                    user_id: {type: string, format: uuid}
+                - type: object
+                  title: GroupChat
+                  required: [type, title]
+                  properties:
+                    type: {type: string, const: group}
+                    title: {type: string, minLength: 1, maxLength: 128}
+                    description: {type: string, maxLength: 512}
+                    member_ids:
+                      type: array
+                      items: {type: string, format: uuid}
+                      maxItems: 199
+      responses:
+        "200":
+          description: Existing private chat returned (idempotent open).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Chat"}
+        "201":
+          description: Chat created; fans out chat.created.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Chat"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /chats/{chat_id}:
+    get:
+      tags: [chats]
+      operationId: getChat
+      summary: Get one chat with own membership state (F-CHAT-1)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      responses:
+        "200":
+          description: Chat.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Chat"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      tags: [chats]
+      operationId: updateChat
+      summary: Edit chat info / default permissions (F-GRP-10, F-GRP-7)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: {type: string, minLength: 1, maxLength: 128}
+                description: {type: string, maxLength: 512}
+                default_permissions: {$ref: "#/components/schemas/PermissionSet"}
+      responses:
+        "200":
+          description: Updated; fans out chat.updated (+ service message for title).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Chat"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+    delete:
+      tags: [chats]
+      operationId: deleteChat
+      summary: Delete chat for me (private also for_both) (F-CHAT-7)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - name: for_both
+          in: query
+          schema: {type: boolean, default: false}
+      responses:
+        "204": {description: Deleted for the requested scope.}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /chats/{chat_id}/history:
+    delete:
+      tags: [chats]
+      operationId: clearHistory
+      summary: Clear history (sets cleared_up_to_seq) (F-CHAT-7)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - name: for_both
+          in: query
+          schema: {type: boolean, default: false}
+      responses:
+        "204": {description: History cleared; fans out chat.cleared.}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /chats/{chat_id}/pin:
+    put:
+      tags: [chats]
+      operationId: pinChat
+      summary: Pin chat in the main list (max 5) (F-CHAT-4)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                position: {type: integer, minimum: 0, maximum: 4}
+      responses:
+        "204": {description: Pinned.}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: PIN_LIMIT_REACHED.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+    delete:
+      tags: [chats]
+      operationId: unpinChat
+      summary: Unpin chat (F-CHAT-4)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      responses:
+        "204": {description: Unpinned.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/read-marker:
+    put:
+      tags: [chats]
+      operationId: setReadMarker
+      summary: Advance the read marker (monotonic) (F-CHAT-8, F-MSG-11)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [last_read_seq]
+              properties:
+                last_read_seq: {type: integer, minimum: 0}
+      responses:
+        "200":
+          description: Current read state (lower values ignored); fans out chat.read.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [last_read_seq, unread_count, unread_mentions]
+                properties:
+                  last_read_seq: {type: integer}
+                  unread_count: {type: integer}
+                  unread_mentions: {type: integer}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/unread:
+    put:
+      tags: [chats]
+      operationId: markUnread
+      summary: Set the manual unread flag (F-CHAT-8)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      responses:
+        "204": {description: Flag set.}
+        "404": {$ref: "#/components/responses/NotFound"}
+    delete:
+      tags: [chats]
+      operationId: clearUnreadFlag
+      summary: Clear the manual unread flag (F-CHAT-8)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      responses:
+        "204": {description: Flag cleared.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/draft:
+    put:
+      tags: [chats]
+      operationId: saveDraft
+      summary: Save the per-chat draft (synced across sessions) (F-CHAT-5)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: {type: string, maxLength: 4096}
+                entities:
+                  type: array
+                  items: {$ref: "#/components/schemas/MessageEntity"}
+                reply_to_message_id: {type: ["string", "null"], format: uuid}
+      responses:
+        "200":
+          description: Saved; fans out chat.draft_updated to own sessions.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Draft"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+    delete:
+      tags: [chats]
+      operationId: clearDraft
+      summary: Clear the draft (F-CHAT-5)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      responses:
+        "204": {description: Cleared.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/notifications:
+    put:
+      tags: [chats]
+      operationId: setChatNotifications
+      summary: Per-chat mute / notification override (F-CHAT-6, F-NOTIF-5)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                mute_duration:
+                  type: ["string", "null"]
+                  enum: [1h, 8h, forever, null]
+                show_previews: {type: boolean}
+                sound: {type: ["string", "null"]}
+      responses:
+        "200":
+          description: Effective per-chat settings.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ChatNotificationOverride"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    delete:
+      tags: [chats]
+      operationId: clearChatNotifications
+      summary: Remove the per-chat override (fall back to global) (F-CHAT-6)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      responses:
+        "204": {description: Override removed.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/preview/{invite_code}:
+    get:
+      tags: [chats]
+      operationId: previewChatInvite
+      summary: Preview a chat behind an invite link (F-GRP-3)
+      parameters:
+        - {$ref: "#/components/parameters/InviteCode"}
+      responses:
+        "200":
+          description: Chat preview.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [chat, already_member]
+                properties:
+                  chat:
+                    type: object
+                    required: [id, type, member_count]
+                    properties:
+                      id: {type: string, format: uuid}
+                      type: {$ref: "#/components/schemas/ChatType"}
+                      title: {type: ["string", "null"]}
+                      avatar: {$ref: "#/components/schemas/Avatar"}
+                      member_count: {type: integer}
+                  already_member: {type: boolean}
+        "422":
+          description: INVITE_LINK_INVALID.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+
+  /chats/join/{invite_code}:
+    post:
+      tags: [chats]
+      operationId: joinChatByInvite
+      summary: Join a group/channel via invite link (idempotent) (F-GRP-3)
+      parameters:
+        - {$ref: "#/components/parameters/InviteCode"}
+      responses:
+        "200":
+          description: Joined (or already a member); fans out chat.member_added + service message.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Chat"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "409": {$ref: "#/components/responses/Conflict"}
+        "422":
+          description: INVITE_LINK_INVALID.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+
+  /chats/{chat_id}/leave:
+    post:
+      tags: [chats]
+      operationId: leaveChat
+      summary: Leave a group/channel (F-GRP-4)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      responses:
+        "204": {description: Left; fans out chat.member_removed + service message.}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: OWNERSHIP_TRANSFER_REQUIRED (owner must transfer first).
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+
+  /chats/{chat_id}/messages:
+    get:
+      tags: [messages]
+      operationId: listMessages
+      summary: Message history with seq anchors (F-MSG-3, F-MSG-4)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+        - {$ref: "#/components/parameters/BeforeSeq"}
+        - {$ref: "#/components/parameters/AfterSeq"}
+        - {$ref: "#/components/parameters/AroundSeq"}
+      responses:
+        "200":
+          description: Messages in ascending seq (tombstones included; hides/cleared excluded).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Message"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    post:
+      tags: [messages]
+      operationId: sendMessage
+      summary: Send a message (idempotent by client_msg_id) (F-MSG-1)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/SendMessageRequest"}
+      responses:
+        "201":
+          description: Message persisted with server-assigned seq; fans out message.new.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Message"}
+        "200":
+          description: Idempotent retry - the original message for this client_msg_id.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Message"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /chats/{chat_id}/messages/bulk-delete:
+    post:
+      tags: [messages]
+      operationId: bulkDeleteMessages
+      summary: Delete up to 100 messages (F-MSG-8, F-MSG-9)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [message_ids]
+              properties:
+                message_ids:
+                  type: array
+                  items: {type: string, format: uuid}
+                  minItems: 1
+                  maxItems: 100
+                for_everyone: {type: boolean, default: false}
+      responses:
+        "200":
+          description: Partial-success summary.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [deleted, skipped]
+                properties:
+                  deleted: {type: integer}
+                  skipped:
+                    type: array
+                    items:
+                      type: object
+                      required: [message_id, code]
+                      properties:
+                        message_id: {type: string, format: uuid}
+                        code: {type: string}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/messages/forward:
+    post:
+      tags: [messages]
+      operationId: forwardMessages
+      summary: Forward up to 100 messages into this chat (F-MSG-6)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [from_chat_id, message_ids, client_msg_ids]
+              properties:
+                from_chat_id: {type: string, format: uuid}
+                message_ids:
+                  type: array
+                  items: {type: string, format: uuid}
+                  minItems: 1
+                  maxItems: 100
+                client_msg_ids:
+                  type: array
+                  items: {type: string, format: uuid}
+                  minItems: 1
+                  maxItems: 100
+                silent: {type: boolean, default: false}
+      responses:
+        "201":
+          description: Forwarded messages (consecutive seqs, original order).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/Message"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /chats/{chat_id}/messages/search:
+    get:
+      tags: [messages]
+      operationId: searchChatMessages
+      summary: Full-text search within one chat (F-SRCH-1)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - name: q
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 256}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: Ranked matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [message, rank]
+                      properties:
+                        message: {$ref: "#/components/schemas/Message"}
+                        rank: {type: number}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /chats/{chat_id}/messages/{message_id}:
+    get:
+      tags: [messages]
+      operationId: getMessage
+      summary: Fetch one message (F-MSG-4)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+      responses:
+        "200":
+          description: Message.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Message"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    patch:
+      tags: [messages]
+      operationId: editMessage
+      summary: Edit own message within 48 h (F-MSG-7)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                text: {type: string, maxLength: 4096}
+                entities:
+                  type: array
+                  items: {$ref: "#/components/schemas/MessageEntity"}
+                link_preview: {type: boolean}
+      responses:
+        "200":
+          description: Edited (edited_at set); fans out message.edited.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Message"}
+        "403":
+          description: FORBIDDEN or EDIT_WINDOW_EXPIRED.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+    delete:
+      tags: [messages]
+      operationId: deleteMessage
+      summary: Delete for me / for everyone (F-MSG-8, F-MSG-9)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+        - name: for_everyone
+          in: query
+          schema: {type: boolean, default: false}
+      responses:
+        "204": {description: Deleted; for_everyone fans out message.deleted.}
+        "403":
+          description: FORBIDDEN or DELETE_WINDOW_EXPIRED.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/messages/{message_id}/reaction:
+    put:
+      tags: [messages]
+      operationId: setReaction
+      summary: Set/replace own reaction (one per user per message) (F-MSG-10)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [emoji]
+              properties:
+                emoji: {type: string, maxLength: 16}
+      responses:
+        "200":
+          description: Updated reactions summary; fans out message.reactions_updated.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/ReactionCount"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+    delete:
+      tags: [messages]
+      operationId: removeReaction
+      summary: Remove own reaction (F-MSG-10)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+      responses:
+        "200":
+          description: Updated reactions summary.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: {$ref: "#/components/schemas/ReactionCount"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/messages/{message_id}/reactions:
+    get:
+      tags: [messages]
+      operationId: listReactions
+      summary: Who reacted (F-MSG-10)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+        - name: emoji
+          in: query
+          schema: {type: string}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: Reaction entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [user_id, emoji, reacted_at]
+                      properties:
+                        user_id: {type: string, format: uuid}
+                        emoji: {type: string}
+                        reacted_at: {type: string, format: date-time}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/messages/{message_id}/pin:
+    put:
+      tags: [messages]
+      operationId: pinMessage
+      summary: Pin a message (needs can_pin_messages) (F-MSG-13)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                notify: {type: boolean, default: true}
+      responses:
+        "204": {description: Pinned; fans out message.pinned.}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: PIN_LIMIT_REACHED (P1 multi-pin cap 100).
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+    delete:
+      tags: [messages]
+      operationId: unpinMessage
+      summary: Unpin a message (F-MSG-13)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+      responses:
+        "204": {description: Unpinned; fans out message.unpinned.}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/messages/{message_id}/receipts:
+    get:
+      tags: [messages]
+      operationId: listReceipts
+      summary: Who has read this message (own messages only) (F-MSG-11)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/MessageId"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: Members with last_read_seq >= message seq.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor, read_count]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [user_id, last_read_seq]
+                      properties:
+                        user_id: {type: string, format: uuid}
+                        last_read_seq: {type: integer}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+                  read_count: {type: integer}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/pins:
+    get:
+      tags: [messages]
+      operationId: listPinnedMessages
+      summary: Pinned messages, newest pin first (F-MSG-13, F-MSG-16)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: Pinned entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [message, pinned_by, pinned_at]
+                      properties:
+                        message: {$ref: "#/components/schemas/Message"}
+                        pinned_by: {type: string, format: uuid}
+                        pinned_at: {type: string, format: date-time}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/members:
+    get:
+      tags: [members]
+      operationId: listMembers
+      summary: Member list with roles and presence (F-GRP-9)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+        - name: q
+          in: query
+          schema: {type: string, maxLength: 64}
+        - name: role
+          in: query
+          schema: {type: string, enum: [owner, admin, member]}
+      responses:
+        "200":
+          description: Members (owner, admins, then by presence recency).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor, member_count]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/ChatMember"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+                  member_count: {type: integer}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    post:
+      tags: [members]
+      operationId: addMembers
+      summary: Add members (needs can_add_members; cap 200) (F-GRP-2)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_ids]
+              properties:
+                user_ids:
+                  type: array
+                  items: {type: string, format: uuid}
+                  minItems: 1
+                  maxItems: 50
+      responses:
+        "200":
+          description: Per-user outcome; fans out chat.member_added + service messages.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [added, refused]
+                properties:
+                  added:
+                    type: array
+                    items: {$ref: "#/components/schemas/ChatMember"}
+                  refused:
+                    type: array
+                    items:
+                      type: object
+                      required: [user_id, code]
+                      properties:
+                        user_id: {type: string, format: uuid}
+                        code: {type: string}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: MEMBER_LIMIT_REACHED (batch would exceed 200; nothing added).
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+
+  /chats/{chat_id}/members/{user_id}:
+    patch:
+      tags: [members]
+      operationId: updateMember
+      summary: Change role / per-member permissions (F-GRP-5, F-GRP-6)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/UserId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                role: {type: string, enum: [admin, member]}
+                permissions: {$ref: "#/components/schemas/PermissionSet"}
+                custom_title: {type: ["string", "null"], maxLength: 16}
+      responses:
+        "200":
+          description: Updated member; fans out chat.member_updated.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ChatMember"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    delete:
+      tags: [members]
+      operationId: removeMember
+      summary: Kick a member (needs can_ban_members) (F-GRP-8)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/UserId"}
+      responses:
+        "204": {description: Removed; fans out chat.member_removed + service message.}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /chats/{chat_id}/invite-links:
+    get:
+      tags: [invite-links]
+      operationId: listInviteLinks
+      summary: List chat invite links (needs can_manage_links) (F-GRP-12)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - {$ref: "#/components/parameters/Limit"}
+        - {$ref: "#/components/parameters/Cursor"}
+      responses:
+        "200":
+          description: Invite links with usage counts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/ChatInviteLink"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+    post:
+      tags: [invite-links]
+      operationId: createInviteLink
+      summary: Create an invite link (P0 single primary; P1 multiple named) (F-GRP-3, F-GRP-12)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: {type: string, maxLength: 64}
+                expires_at: {type: string, format: date-time}
+                max_uses: {type: integer, minimum: 1, maximum: 200}
+      responses:
+        "201":
+          description: Link created.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/ChatInviteLink"}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /chats/{chat_id}/invite-links/{link_id}:
+    delete:
+      tags: [invite-links]
+      operationId: revokeInviteLink
+      summary: Revoke an invite link (existing members unaffected) (F-GRP-12)
+      parameters:
+        - {$ref: "#/components/parameters/ChatId"}
+        - name: link_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "204": {description: Revoked.}
+        "403": {$ref: "#/components/responses/Forbidden"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /media/uploads:
+    post:
+      tags: [media]
+      operationId: createUpload
+      summary: Start a chunked resumable upload (8 MiB parts) (F-MEDIA-5)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [file_name, content_type, size_bytes, kind]
+              properties:
+                file_name: {type: string, maxLength: 255}
+                content_type: {type: string, examples: [image/jpeg]}
+                size_bytes: {type: integer, minimum: 1, maximum: 2147483648}
+                kind: {$ref: "#/components/schemas/AttachmentKind"}
+                as_file: {type: boolean, default: false, description: Skip compression/EXIF strip; keep original bytes.}
+      responses:
+        "201":
+          description: Upload created; PUT parts directly to MinIO presigned URLs.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/UploadCreated"}
+        "413":
+          description: FILE_TOO_LARGE.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+        "415":
+          description: UNSUPPORTED_MEDIA_TYPE.
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+        "429": {$ref: "#/components/responses/RateLimited"}
+
+  /media/uploads/{upload_id}/parts:
+    get:
+      tags: [media]
+      operationId: getUploadParts
+      summary: Get more presigned part URLs (also the resume path) (F-MEDIA-5)
+      parameters:
+        - {$ref: "#/components/parameters/UploadId"}
+        - name: from
+          in: query
+          required: true
+          schema: {type: integer, minimum: 1}
+        - name: count
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 8, default: 8}
+      responses:
+        "200":
+          description: Presigned PUT URLs (TTL 3600 s).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [part_urls]
+                properties:
+                  part_urls:
+                    type: array
+                    items: {$ref: "#/components/schemas/PartUrl"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /media/uploads/{upload_id}/complete:
+    post:
+      tags: [media]
+      operationId: completeUpload
+      summary: Finish the upload; server mime-sniffs and enqueues processing (F-MEDIA-5, F-MEDIA-6)
+      parameters:
+        - {$ref: "#/components/parameters/UploadId"}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [parts]
+              properties:
+                parts:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: object
+                    required: [part_number, etag]
+                    properties:
+                      part_number: {type: integer, minimum: 1}
+                      etag: {type: string}
+      responses:
+        "202":
+          description: Attachment accepted (state processing); usable in sends immediately.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Attachment"}
+        "404": {$ref: "#/components/responses/NotFound"}
+        "409":
+          description: UPLOAD_INCOMPLETE (missing/mismatched parts).
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+        "415":
+          description: UNSUPPORTED_MEDIA_TYPE (sniffed type contradicts declaration; object deleted).
+          content:
+            application/problem+json:
+              schema: {$ref: "#/components/schemas/Problem"}
+
+  /media/uploads/{upload_id}:
+    delete:
+      tags: [media]
+      operationId: cancelUpload
+      summary: Cancel an in-progress upload (F-MEDIA-5)
+      parameters:
+        - {$ref: "#/components/parameters/UploadId"}
+      responses:
+        "204": {description: Multipart upload aborted; row deleted.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /media/{attachment_id}/{variant}:
+    get:
+      tags: [media]
+      operationId: downloadVariant
+      summary: Redirect to a presigned MinIO URL (TTL 600 s) (F-MEDIA-6, F-MEDIA-7)
+      parameters:
+        - name: attachment_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+        - name: variant
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [orig, thumb, medium, full, poster, playback, voice]
+      responses:
+        "302":
+          description: Redirect to presigned GET URL. Content-Disposition attachment for file originals.
+          headers:
+            Location:
+              schema: {type: string}
+        "403": {$ref: "#/components/responses/ChatAccessDenied"}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+  /settings:
+    get:
+      tags: [settings]
+      operationId: getSettings
+      summary: Get the settings document (F-SET-1)
+      responses:
+        "200":
+          description: Settings.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Settings"}
+    patch:
+      tags: [settings]
+      operationId: updateSettings
+      summary: Update settings (any subset) (F-SET-1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/Settings"}
+      responses:
+        "200":
+          description: Full updated document.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Settings"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /settings/notifications:
+    get:
+      tags: [settings]
+      operationId: getNotificationSettings
+      summary: Get global notification settings (F-NOTIF-3)
+      responses:
+        "200":
+          description: Notification settings.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NotificationSettings"}
+    patch:
+      tags: [settings]
+      operationId: updateNotificationSettings
+      summary: Update global notification settings (F-NOTIF-3, F-NOTIF-4, F-NOTIF-5)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: "#/components/schemas/NotificationSettingsPatch"}
+      responses:
+        "200":
+          description: Full updated settings.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/NotificationSettings"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /push-subscriptions:
+    get:
+      tags: [push]
+      operationId: listPushSubscriptions
+      summary: List own push subscriptions (F-NOTIF-1)
+      responses:
+        "200":
+          description: Subscriptions (one per session).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, next_cursor]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: "#/components/schemas/PushSubscription"}
+                  next_cursor: {$ref: "#/components/schemas/NextCursor"}
+    post:
+      tags: [push]
+      operationId: createPushSubscription
+      summary: Register the Web Push subscription for this session (F-NOTIF-1)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [endpoint, keys]
+              properties:
+                endpoint: {type: string, format: uri}
+                keys:
+                  type: object
+                  required: [p256dh, auth]
+                  properties:
+                    p256dh: {type: string}
+                    auth: {type: string}
+      responses:
+        "201":
+          description: Stored (replaces any prior subscription of this session).
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PushSubscription"}
+        "422": {$ref: "#/components/responses/Validation"}
+
+  /push-subscriptions/{subscription_id}:
+    delete:
+      tags: [push]
+      operationId: deletePushSubscription
+      summary: Remove a push subscription (F-NOTIF-1)
+      parameters:
+        - name: subscription_id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "204": {description: Removed.}
+        "404": {$ref: "#/components/responses/NotFound"}
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: 15-min access JWT. Claims include sub (user_id) and sid (session_id).
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: pigeon_rt
+      description: 30-day rotating refresh token; httpOnly, Secure, SameSite=Strict, Path=/api/v1/auth.
+
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+    Cursor:
+      name: cursor
+      in: query
+      schema: {type: string, description: Opaque base64 cursor from next_cursor.}
+    ChatId:
+      name: chat_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    MessageId:
+      name: message_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    UserId:
+      name: user_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    UploadId:
+      name: upload_id
+      in: path
+      required: true
+      schema: {type: string, format: uuid}
+    InviteCode:
+      name: invite_code
+      in: path
+      required: true
+      schema: {type: string}
+    BeforeSeq:
+      name: before_seq
+      in: query
+      schema: {type: integer, minimum: 1}
+      description: Page of messages with seq < value (mutually exclusive with other anchors).
+    AfterSeq:
+      name: after_seq
+      in: query
+      schema: {type: integer, minimum: 0}
+      description: Page of messages with seq > value (gap recovery).
+    AroundSeq:
+      name: around_seq
+      in: query
+      schema: {type: integer, minimum: 1}
+      description: Centered window around a seq (jump-to-message/unread divider).
+
+  responses:
+    Unauthorized:
+      description: UNAUTHORIZED, INVALID_CREDENTIALS, TOTP_REQUIRED, TOTP_INVALID, or SESSION_REVOKED.
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Forbidden:
+      description: FORBIDDEN, USER_BLOCKED, or ACCOUNT_SUSPENDED.
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    ChatAccessDenied:
+      description: CHAT_ACCESS_DENIED (not an active member, or missing permission flag).
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    NotFound:
+      description: NOT_FOUND (absent or hidden from this user).
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Conflict:
+      description: CONFLICT (uniqueness or state conflict).
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    Validation:
+      description: VALIDATION_FAILED with errors[] field details.
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+    RateLimited:
+      description: RATE_LIMITED (or SLOW_MODE_ACTIVE); see Retry-After.
+      headers:
+        Retry-After:
+          schema: {type: integer}
+      content:
+        application/problem+json:
+          schema: {$ref: "#/components/schemas/Problem"}
+
+  schemas:
+    Problem:
+      type: object
+      description: RFC 9457 problem details with Pigeon extensions.
+      required: [type, title, status, code]
+      properties:
+        type: {type: string, format: uri, examples: ["https://pigeon.example/errors/rate-limited"]}
+        title: {type: string}
+        status: {type: integer}
+        detail: {type: string}
+        instance: {type: string}
+        code:
+          type: string
+          description: Machine constant, e.g. VALIDATION_FAILED, CHAT_ACCESS_DENIED.
+        errors:
+          type: array
+          items:
+            type: object
+            required: [field, message]
+            properties:
+              field: {type: string}
+              message: {type: string}
+
+    NextCursor:
+      type: ["string", "null"]
+      description: Opaque cursor for the next page; null when exhausted.
+
+    ChatType:
+      type: string
+      enum: [private, group, channel, saved]
+
+    AttachmentKind:
+      type: string
+      enum: [photo, video, file, voice, video_note, sticker, gif]
+
+    Avatar:
+      type: ["object", "null"]
+      required: [attachment_id]
+      properties:
+        attachment_id: {type: string, format: uuid}
+        blurhash: {type: ["string", "null"]}
+
+    User:
+      type: object
+      required: [id, username, display_name, is_bot, online, deleted]
+      properties:
+        id: {type: string, format: uuid}
+        username: {type: string}
+        display_name: {type: string}
+        bio: {type: ["string", "null"]}
+        avatar: {$ref: "#/components/schemas/Avatar"}
+        is_bot: {type: boolean}
+        online: {type: boolean}
+        last_seen_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Null while online or when hidden by privacy settings.
+        is_contact: {type: boolean}
+        is_blocked: {type: boolean}
+        deleted: {type: boolean, description: Soft-deleted accounts render as "Deleted Account".}
+
+    OwnUser:
+      allOf:
+        - {$ref: "#/components/schemas/User"}
+        - type: object
+          required: [email, totp_enabled, created_at]
+          properties:
+            email: {type: string, format: email}
+            totp_enabled: {type: boolean}
+            pending_deletion_at: {type: ["string", "null"], format: date-time}
+            created_at: {type: string, format: date-time}
+
+    Session:
+      type: object
+      required: [id, device_label, ip, current, created_at, last_active_at]
+      properties:
+        id: {type: string, format: uuid}
+        device_label: {type: ["string", "null"]}
+        ip: {type: string}
+        user_agent: {type: ["string", "null"]}
+        current: {type: boolean}
+        created_at: {type: string, format: date-time}
+        last_active_at: {type: string, format: date-time}
+
+    AuthResponse:
+      type: object
+      required: [user, access_token, token_type, expires_in, session]
+      properties:
+        user: {$ref: "#/components/schemas/OwnUser"}
+        access_token: {type: string}
+        token_type: {type: string, const: Bearer}
+        expires_in: {type: integer, const: 900}
+        session: {$ref: "#/components/schemas/Session"}
+
+    Invite:
+      type: object
+      required: [id, code, max_uses, use_count, created_by, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        code: {type: string, examples: [PGN-7K2M-XR9Q]}
+        max_uses: {type: integer}
+        use_count: {type: integer}
+        expires_at: {type: ["string", "null"], format: date-time}
+        note: {type: ["string", "null"]}
+        created_by: {type: string, format: uuid}
+        revoked_at: {type: ["string", "null"], format: date-time}
+        created_at: {type: string, format: date-time}
+
+    Contact:
+      type: object
+      required: [user, added_at]
+      properties:
+        user: {$ref: "#/components/schemas/User"}
+        alias: {type: ["string", "null"]}
+        added_at: {type: string, format: date-time}
+
+    PermissionSet:
+      type: object
+      description: Canonical permission flags (foundation section 4.2.9). Partial objects merge over defaults.
+      properties:
+        can_send_messages: {type: boolean}
+        can_send_media: {type: boolean}
+        can_add_members: {type: boolean}
+        can_pin_messages: {type: boolean}
+        can_change_info: {type: boolean}
+        can_delete_messages: {type: boolean}
+        can_ban_members: {type: boolean}
+        can_manage_calls: {type: boolean}
+        can_post: {type: boolean}
+        can_manage_links: {type: boolean}
+
+    Membership:
+      type: object
+      description: The calling user's own ChatMember + read state.
+      required: [role, permissions, joined_at, last_read_seq, unread_flag, cleared_up_to_seq]
+      properties:
+        role: {type: string, enum: [owner, admin, member]}
+        permissions: {$ref: "#/components/schemas/PermissionSet"}
+        joined_at: {type: string, format: date-time}
+        last_read_seq: {type: integer}
+        unread_flag: {type: boolean}
+        muted_until: {type: ["string", "null"], format: date-time}
+        muted_forever: {type: boolean}
+        pin_position: {type: ["integer", "null"]}
+        is_archived: {type: boolean}
+        cleared_up_to_seq: {type: integer}
+
+    ChatMember:
+      type: object
+      description: Another member as seen in the member list.
+      required: [user, role, permissions, joined_at]
+      properties:
+        user: {$ref: "#/components/schemas/User"}
+        role: {type: string, enum: [owner, admin, member]}
+        permissions: {$ref: "#/components/schemas/PermissionSet"}
+        custom_title: {type: ["string", "null"]}
+        joined_at: {type: string, format: date-time}
+        added_by: {type: ["string", "null"], format: uuid}
+
+    Draft:
+      type: object
+      required: [text, entities, updated_at]
+      properties:
+        text: {type: string, maxLength: 4096}
+        entities:
+          type: array
+          items: {$ref: "#/components/schemas/MessageEntity"}
+        reply_to_message_id: {type: ["string", "null"], format: uuid}
+        updated_at: {type: string, format: date-time}
+
+    Chat:
+      type: object
+      required: [id, type, member_count, last_seq, unread_count, unread_mentions, membership, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        type: {$ref: "#/components/schemas/ChatType"}
+        title: {type: ["string", "null"], description: Null for private/saved (render the peer/self).}
+        description: {type: ["string", "null"]}
+        avatar: {$ref: "#/components/schemas/Avatar"}
+        peer:
+          oneOf:
+            - {$ref: "#/components/schemas/User"}
+            - {type: "null"}
+          description: The other participant, private chats only.
+        member_count: {type: integer}
+        last_seq: {type: integer}
+        last_message:
+          oneOf:
+            - {$ref: "#/components/schemas/Message"}
+            - {type: "null"}
+        unread_count: {type: integer}
+        unread_mentions: {type: integer}
+        membership: {$ref: "#/components/schemas/Membership"}
+        draft:
+          oneOf:
+            - {$ref: "#/components/schemas/Draft"}
+            - {type: "null"}
+        pinned_message_id: {type: ["string", "null"], format: uuid}
+        slow_mode_s: {type: ["integer", "null"]}
+        auto_delete_ttl_s: {type: ["integer", "null"]}
+        created_at: {type: string, format: date-time}
+
+    MessageEntity:
+      type: object
+      required: [type, offset, length]
+      properties:
+        type:
+          type: string
+          enum: [bold, italic, underline, strikethrough, spoiler, code, pre, link, mention, custom_emoji]
+        offset: {type: integer, minimum: 0, description: UTF-16 code units.}
+        length: {type: integer, minimum: 1}
+        url: {type: string, description: For type=link.}
+        user_id: {type: string, format: uuid, description: For type=mention (server-resolved).}
+        sticker_id: {type: string, format: uuid, description: For type=custom_emoji (P1).}
+
+    ReplyRef:
+      type: ["object", "null"]
+      required: [message_id, seq, sender_id]
+      properties:
+        message_id: {type: string, format: uuid}
+        seq: {type: integer}
+        sender_id: {type: string, format: uuid}
+        excerpt: {type: ["string", "null"], maxLength: 128}
+        type: {type: string}
+
+    ForwardRef:
+      type: ["object", "null"]
+      properties:
+        user_id: {type: ["string", "null"], format: uuid}
+        display_name: {type: string}
+        chat_id: {type: ["string", "null"], format: uuid}
+        message_id: {type: ["string", "null"], format: uuid}
+        forwarded_at: {type: string, format: date-time}
+
+    LinkPreview:
+      type: ["object", "null"]
+      required: [url]
+      properties:
+        url: {type: string, format: uri}
+        site_name: {type: ["string", "null"]}
+        title: {type: ["string", "null"]}
+        description: {type: ["string", "null"]}
+        image_attachment_id: {type: ["string", "null"], format: uuid}
+
+    ReactionCount:
+      type: object
+      required: [emoji, count, me]
+      properties:
+        emoji: {type: string}
+        count: {type: integer}
+        me: {type: boolean, description: Whether the calling user set this reaction.}
+
+    ServiceInfo:
+      type: ["object", "null"]
+      required: [action, actor_id]
+      properties:
+        action:
+          type: string
+          enum: [chat_created, member_joined, member_left, member_added, member_removed,
+                 title_changed, avatar_changed, message_pinned, call_ended, auto_delete_changed]
+        actor_id: {type: string, format: uuid}
+        target_user_id: {type: ["string", "null"], format: uuid}
+        old_title: {type: ["string", "null"]}
+        new_title: {type: ["string", "null"]}
+        message_id: {type: ["string", "null"], format: uuid}
+
+    Attachment:
+      type: object
+      required: [id, kind, content_type, size_bytes, state, variants]
+      properties:
+        id: {type: string, format: uuid}
+        kind: {$ref: "#/components/schemas/AttachmentKind"}
+        file_name: {type: ["string", "null"]}
+        content_type: {type: string}
+        size_bytes: {type: integer}
+        width: {type: ["integer", "null"]}
+        height: {type: ["integer", "null"]}
+        duration_s: {type: ["number", "null"]}
+        blurhash: {type: ["string", "null"]}
+        waveform: {type: ["string", "null"], description: Base64 of 100 uint8 RMS buckets (voice).}
+        album_position: {type: ["integer", "null"]}
+        state: {type: string, enum: [uploading, processing, ready, blocked]}
+        variants:
+          type: array
+          items: {type: string, enum: [orig, thumb, medium, full, poster, playback, voice]}
+          description: Variants available now; grows as the media worker finishes.
+
+    Message:
+      type: object
+      required: [id, chat_id, seq, sender_id, type, attachments, reactions, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        chat_id: {type: string, format: uuid}
+        seq: {type: integer, minimum: 1}
+        sender_id: {type: string, format: uuid}
+        type:
+          type: string
+          enum: [text, media, voice, video_note, sticker, gif, poll, location, contact, call, service]
+        text: {type: ["string", "null"], maxLength: 4096}
+        entities:
+          type: array
+          items: {$ref: "#/components/schemas/MessageEntity"}
+        attachments:
+          type: array
+          items: {$ref: "#/components/schemas/Attachment"}
+        reply_to: {$ref: "#/components/schemas/ReplyRef"}
+        forward_from: {$ref: "#/components/schemas/ForwardRef"}
+        thread_root_id: {type: ["string", "null"], format: uuid}
+        reply_count: {type: integer, description: Thread replies (P1).}
+        link_preview: {$ref: "#/components/schemas/LinkPreview"}
+        reactions:
+          type: array
+          items: {$ref: "#/components/schemas/ReactionCount"}
+        service: {$ref: "#/components/schemas/ServiceInfo"}
+        views: {type: ["integer", "null"], description: Channel post views (P1).}
+        is_pinned: {type: boolean}
+        silent: {type: boolean}
+        scheduled_at: {type: ["string", "null"], format: date-time}
+        edited_at: {type: ["string", "null"], format: date-time}
+        deleted_at:
+          type: ["string", "null"]
+          format: date-time
+          description: Tombstone marker; when set, text/entities/attachments are emptied.
+        client_msg_id:
+          type: ["string", "null"]
+          format: uuid
+          description: Echoed only to the sender's own sessions.
+        created_at: {type: string, format: date-time}
+
+    SendMessageRequest:
+      type: object
+      required: [client_msg_id]
+      properties:
+        client_msg_id:
+          type: string
+          format: uuid
+          description: Client-generated UUIDv7, unique per chat; idempotency + optimistic-UI key.
+        type:
+          type: string
+          enum: [text, media, sticker, gif, poll]
+          default: text
+        text: {type: ["string", "null"], maxLength: 4096, description: Caption (max 1024) for media.}
+        entities:
+          type: array
+          items: {$ref: "#/components/schemas/MessageEntity"}
+        reply_to_message_id: {type: ["string", "null"], format: uuid}
+        attachment_ids:
+          type: array
+          items: {type: string, format: uuid}
+          maxItems: 10
+          description: 2-10 photo/video attachments form an album.
+        link_preview: {type: boolean, default: true}
+        silent: {type: boolean, default: false, description: P1 (F-MSG-20).}
+        scheduled_at: {type: ["string", "null"], format: date-time, description: P1 (F-MSG-19).}
+        thread_root_id: {type: ["string", "null"], format: uuid, description: P1 (F-MSG-21).}
+
+    ChatInviteLink:
+      type: object
+      required: [id, code, url, use_count, created_by, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        code: {type: string}
+        url: {type: string, format: uri, examples: ["https://pigeon.example/join/jXq4vB9tKw"]}
+        name: {type: ["string", "null"]}
+        expires_at: {type: ["string", "null"], format: date-time}
+        max_uses: {type: ["integer", "null"]}
+        use_count: {type: integer}
+        created_by: {type: string, format: uuid}
+        revoked_at: {type: ["string", "null"], format: date-time}
+        created_at: {type: string, format: date-time}
+
+    UploadCreated:
+      type: object
+      required: [upload_id, attachment_id, part_size, part_count, part_urls]
+      properties:
+        upload_id: {type: string, format: uuid}
+        attachment_id: {type: string, format: uuid, description: Equal to upload_id.}
+        part_size: {type: integer, const: 8388608}
+        part_count: {type: integer, minimum: 1}
+        part_urls:
+          type: array
+          items: {$ref: "#/components/schemas/PartUrl"}
+          description: First up to 8 presigned URLs; request more via the parts endpoint.
+
+    PartUrl:
+      type: object
+      required: [part_number, url, expires_in]
+      properties:
+        part_number: {type: integer, minimum: 1}
+        url: {type: string, format: uri}
+        expires_in: {type: integer, const: 3600}
+
+    Settings:
+      type: object
+      properties:
+        theme: {type: string, enum: [light, dark, system]}
+        privacy:
+          type: object
+          description: P1 (F-SET-5).
+          properties:
+            last_seen: {type: string, enum: [everyone, contacts, nobody]}
+            profile_photo: {type: string, enum: [everyone, contacts, nobody]}
+            group_invites: {type: string, enum: [everyone, contacts, nobody]}
+
+    NotificationScope:
+      type: object
+      required: [enabled, show_previews]
+      properties:
+        enabled: {type: boolean}
+        sound: {type: ["string", "null"]}
+        show_previews: {type: boolean}
+
+    NotificationSettings:
+      type: object
+      required: [private_chats, groups, channels, global_mute_until]
+      properties:
+        private_chats: {$ref: "#/components/schemas/NotificationScope"}
+        groups: {$ref: "#/components/schemas/NotificationScope"}
+        channels: {$ref: "#/components/schemas/NotificationScope"}
+        global_mute_until: {type: ["string", "null"], format: date-time}
+
+    NotificationSettingsPatch:
+      type: object
+      properties:
+        private_chats: {$ref: "#/components/schemas/NotificationScope"}
+        groups: {$ref: "#/components/schemas/NotificationScope"}
+        channels: {$ref: "#/components/schemas/NotificationScope"}
+        global_mute_duration:
+          type: ["string", "null"]
+          enum: [1h, 8h, forever, null]
+
+    ChatNotificationOverride:
+      type: object
+      required: [muted_until, muted_forever]
+      properties:
+        muted_until: {type: ["string", "null"], format: date-time}
+        muted_forever: {type: boolean}
+        show_previews: {type: ["boolean", "null"], description: Null = inherit global.}
+        sound: {type: ["string", "null"]}
+
+    PushSubscription:
+      type: object
+      required: [id, session_id, endpoint, created_at]
+      properties:
+        id: {type: string, format: uuid}
+        session_id: {type: string, format: uuid}
+        endpoint: {type: string, format: uri}
+        created_at: {type: string, format: date-time}
